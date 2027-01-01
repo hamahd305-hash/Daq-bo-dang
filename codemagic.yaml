@@ -13,26 +13,57 @@ workflows:
           echo "Using $ZIP"
           unzip -o "$ZIP"
       - name: Install XcodeGen
-        script: brew install xcodegen
+        script: |
+          if command -v xcodegen >/dev/null 2>&1; then
+            echo "XcodeGen already installed: $(xcodegen --version)"
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
       - name: Generate Xcode project
         script: xcodegen generate
       - name: Resolve packages
         script: xcodebuild -resolvePackageDependencies -project DengBoDeq.xcodeproj -scheme DengBoDeq
       - name: Build unsigned app
         script: |
+          set -o pipefail
           xcodebuild -project DengBoDeq.xcodeproj -scheme DengBoDeq \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee /tmp/xcodebuild.log || { echo "=== SWIFT ERRORS (error:) ==="; grep -E "error:" /tmp/xcodebuild.log | head -n 100; exit 1; }
       - name: Package IPA
         script: |
+          set -e
           APP=$(find build -name "DengBoDeq.app" -path "*Release-iphoneos*" | head -n 1)
           if [ -z "$APP" ]; then echo "App not found"; find build -name "*.app"; exit 1; fi
+          echo "App: $APP"
+          # zsign (ESign) locates the main binary via CFBundleExecutable;
+          # fail loudly here instead of shipping an IPA that won't sign.
+          EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$APP/Info.plist" || true)
+          echo "CFBundleExecutable: $EXEC"
+          if [ -z "$EXEC" ] || [ ! -f "$APP/$EXEC" ]; then
+            echo "ERROR: CFBundleExecutable missing or binary not found"
+            plutil -p "$APP/Info.plist" || true
+            ls -la "$APP"
+            exit 1
+          fi
+          echo "Version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist") ($( /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist"))"
+          echo "Bundle contents:"
+          find "$APP" -maxdepth 2 | sort
           rm -rf Payload DengBoDeq-unsigned.ipa DengBoDeq-unsigned.zip
           mkdir Payload
-          cp -R "$APP" Payload/
-          zip -r DengBoDeq-unsigned.ipa Payload
+          ditto "$APP" "Payload/DengBoDeq.app"
+          # Strip anything that breaks re-signing: partial signature
+          # seals, provisioning leftovers and macOS metadata.
+          rm -rf Payload/DengBoDeq.app/_CodeSignature
+          rm -f Payload/DengBoDeq.app/embedded.mobileprovision
+          find Payload -name ".DS_Store" -delete
+          find Payload -name "__MACOSX" -type d -prune -exec rm -rf {} +
+          # -y preserves symlinks (embedded frameworks) instead of
+          # dereferencing them into duplicate files zsign chokes on.
+          zip -ry DengBoDeq-unsigned.ipa Payload
           zip DengBoDeq-unsigned.zip DengBoDeq-unsigned.ipa
+          echo "IPA contents:"
+          unzip -l DengBoDeq-unsigned.ipa | head -n 50
     artifacts:
       - DengBoDeq-unsigned.zip
